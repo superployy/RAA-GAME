@@ -1,0 +1,1370 @@
+--[[
+    HELLO KITTY NEON - PRO EDITION ♡
+    - Persistent 3D wallhack (role colors)
+    - Aimbot that only hits Murderers
+    - Auto‑collect & anti‑kick
+    - Optimized for performance
+--]]
+
+-- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local Mouse = LP:GetMouse()
+
+-- Settings
+local Settings = {
+    -- Visual
+    ESP = true,
+    Hitbox = true,
+    Tracers = true,
+    ShowMurdererTools = true,
+    ColorAvatar = false,      -- 3D wallhack
+    -- Combat
+    AimbotEnabled = true,
+    AimbotFOV = 120,
+    AimbotPart = "Head",
+    AimbotSmoothing = 5,
+    AimbotSilent = false,
+    DrawFOVCircle = true,
+    BigHitboxRadius = 1,
+    AutoKnifeThrow = false,
+    AutoShoot = false,
+    -- Movement
+    NoClip = false,
+    Speed = 16,
+    JumpPower = 50,
+    FOV = 70,
+    -- Farming
+    AutoFarm = false,
+    AutoPickupGun = false,
+    InnocentGun = false,
+    AutoSpawnGun = false,
+    -- Troll
+    FlingSheriff = false,
+    FlingMurderer = false,
+    AntiFling = false,
+    HostageMode = false,
+    MurdererKillAll = false,
+    SteelCable = false,
+    -- Extra
+    AntiKick = true,
+}
+
+-- Internal variables
+local espObjects = {}
+local noclipConn = nil
+local autoFarmConn = nil
+local hostageConn = nil
+local antiFlingConn = nil
+local avatarHighlights = {}
+local avatarConnections = {}
+local screenGui = nil
+local mainFrame = nil
+local teleportFrame = nil
+local menuButton = nil
+local teleportButton = nil
+local minimized = false
+local killAllButton = nil
+local lastKillAllTime = 0
+local killAllCooldown = 3
+local aimbotCircle = nil
+
+-- ========== IMPROVED ROLE DETECTION ==========
+local function getRole(player)
+    if player == LP then return "You" end
+
+    -- 1) Team check
+    if player.Team then
+        local teamName = player.Team.Name:lower()
+        if teamName:find("murderer") or teamName:find("killer") then return "Murderer" end
+        if teamName:find("sheriff") or teamName:find("police") or teamName:find("detective") then return "Sheriff" end
+        if teamName:find("innocent") or teamName:find("civilian") then return "Innocent" end
+    end
+
+    -- 2) Scan tools (character + backpack)
+    local function scanTools(container)
+        for _, tool in pairs(container:GetChildren()) do
+            if tool:IsA("Tool") then
+                local name = tool.Name:lower()
+                if name:find("knife") or name:find("dagger") or name:find("sword") or name:find("murderer") or name:find("blade") then
+                    return "Murderer"
+                end
+                if name:find("gun") or name:find("pistol") or name:find("revolver") or name:find("sheriff") or name:find("shoot") then
+                    return "Sheriff"
+                end
+                if tool:FindFirstChild("WeaponType") then
+                    local wt = tool.WeaponType
+                    if wt and wt.Value and tostring(wt.Value):lower():find("knife") then return "Murderer" end
+                    if wt and wt.Value and tostring(wt.Value):lower():find("gun") then return "Sheriff" end
+                end
+            end
+        end
+        return nil
+    end
+
+    local char = player.Character
+    if char then
+        local role = scanTools(char)
+        if role then return role end
+    end
+    local role = scanTools(player.Backpack)
+    if role then return role end
+
+    return "Innocent"
+end
+
+local function getRoleColor(role)
+    if role == "Murderer" then return Color3.fromRGB(255, 50, 50)      -- Red
+    elseif role == "Sheriff" then return Color3.fromRGB(50, 150, 255) -- Blue
+    else return Color3.fromRGB(50, 255, 100) end                      -- Green
+end
+
+local function isMurderer(player)
+    return getRole(player) == "Murderer"
+end
+
+local function hasKnife(player)
+    local char = player.Character
+    if not char then return false end
+    for _, tool in pairs(char:GetChildren()) do
+        if tool:IsA("Tool") and (tool.Name:lower():find("knife") or tool.Name:lower():find("dagger") or tool.Name:lower():find("sword") or tool.Name:lower():find("murderer")) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasGun(player)
+    local char = player.Character
+    if not char then return false end
+    for _, tool in pairs(char:GetChildren()) do
+        if tool:IsA("Tool") and (tool.Name:lower():find("gun") or tool.Name:lower():find("pistol") or tool.Name:lower():find("revolver") or tool.Name:lower():find("sheriff")) then
+            return true
+        end
+    end
+    return false
+end
+
+-- ========== STEEL CABLE ==========
+local function createSteelCable(pointA, pointB)
+    local distance = (pointB - pointA).Magnitude
+    if distance < 0.5 then return end
+    local midPoint = (pointA + pointB) / 2
+    local cable = Instance.new("Part")
+    cable.Size = Vector3.new(0.2, distance, 0.2)
+    cable.CFrame = CFrame.new(midPoint, pointB) * CFrame.new(0, -distance/2, 0)
+    cable.BrickColor = BrickColor.new("Medium stone grey")
+    cable.Material = Enum.Material.Metal
+    cable.Anchored = true
+    cable.CanCollide = false
+    cable.Parent = workspace
+    local att = Instance.new("Attachment", cable)
+    local trail = Instance.new("Trail", att)
+    trail.Lifetime = 0.1
+    trail.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+    trail.Color = ColorSequence.new(Color3.fromRGB(255, 200, 220))
+    trail.Enabled = true
+    game:GetService("Debris"):AddItem(cable, 0.5)
+end
+
+-- ========== AIMBOT (PRO) ==========
+local function isTargetVisible(targetPart)
+    local origin = Camera.CFrame.Position
+    local direction = (targetPart.Position - origin).Unit
+    local ray = Ray.new(origin, direction * (targetPart.Position - origin).Magnitude)
+    local hit, position = workspace:FindPartOnRay(ray, LP.Character)
+    if hit then
+        local hitPart = hit
+        while hitPart.Parent ~= targetPart.Parent and hitPart.Parent ~= workspace do
+            hitPart = hitPart.Parent
+        end
+        return hitPart == targetPart.Parent
+    end
+    return true
+end
+
+local function getClosestMurderer(fovDegrees)
+    local char = LP.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+
+    local closest = nil
+    local closestAngle = fovDegrees
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    local radius = Settings.BigHitboxRadius or 1
+
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and isMurderer(plr) then
+            local targetPart = nil
+            if Settings.AimbotPart == "Head" then
+                targetPart = plr.Character:FindFirstChild("Head")
+            end
+            if not targetPart then
+                targetPart = plr.Character:FindFirstChild("HumanoidRootPart")
+            end
+            if targetPart then
+                local targetPos = targetPart.Position
+                local hrpPos = hrp.Position
+                if (targetPos - hrpPos).Magnitude <= radius then
+                    local screenPos, onScreen = Camera:WorldToViewportPoint(targetPos)
+                    if onScreen then
+                        local angle = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                        angle = angle / Camera.ViewportSize.X * 360
+                        if angle < closestAngle then
+                            if isTargetVisible(targetPart) then
+                                closestAngle = angle
+                                closest = plr
+                            end
+                        end
+                    end
+                else
+                    local screenPos, onScreen = Camera:WorldToViewportPoint(targetPos)
+                    if onScreen then
+                        local angle = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                        angle = angle / Camera.ViewportSize.X * 360
+                        if angle < closestAngle then
+                            if isTargetVisible(targetPart) then
+                                closestAngle = angle
+                                closest = plr
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return closest
+end
+
+local function doSilentAim(targetPart, tool)
+    if not tool then return end
+    local remote = tool:FindFirstChild("Shoot") or tool:FindFirstChild("Fire") or tool:FindFirstChild("GunEvent")
+    if remote and remote:IsA("RemoteEvent") then
+        remote:FireServer(targetPart.CFrame)
+    end
+    tool:Activate()
+end
+
+local function doVisibleAimbot()
+    if not Settings.AimbotEnabled then return end
+    local char = LP.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    local isGun = tool.Name:lower():find("gun") or tool.Name:lower():find("sheriff") or tool.Name:lower():find("pistol") or tool.Name:lower():find("revolver")
+    if not isGun then return end
+
+    local target = getClosestMurderer(Settings.AimbotFOV)
+    if not target then return end
+
+    local targetPart = nil
+    if Settings.AimbotPart == "Head" then
+        targetPart = target.Character:FindFirstChild("Head")
+    end
+    if not targetPart then
+        targetPart = target.Character:FindFirstChild("HumanoidRootPart")
+    end
+    if not targetPart then return end
+
+    if Settings.AimbotSilent then
+        doSilentAim(targetPart, tool)
+        if Settings.SteelCable and char.HumanoidRootPart then
+            createSteelCable(char.HumanoidRootPart.Position, targetPart.Position)
+        end
+    else
+        local targetScreen = Camera:WorldToViewportPoint(targetPart.Position)
+        local targetPos = Vector2.new(targetScreen.X, targetScreen.Y)
+        local currentPos = Vector2.new(Mouse.X, Mouse.Y)
+        local delta = targetPos - currentPos
+        if delta.Magnitude > 1 then
+            local step = delta / Settings.AimbotSmoothing
+            mousemoverel(step.X, step.Y)
+        end
+        tool:Activate()
+        if Settings.SteelCable and char.HumanoidRootPart then
+            createSteelCable(char.HumanoidRootPart.Position, targetPart.Position)
+        end
+    end
+end
+
+-- ========== 3D AVATAR HIGHLIGHT (PERSISTENT) ==========
+local function createPlayerHighlight(player)
+    if player == LP then return nil end
+    local char = player.Character
+    if not char then return nil end
+    local role = getRole(player)
+    local color = getRoleColor(role)
+    local highlight = Instance.new("Highlight")
+    highlight.FillColor = color
+    highlight.OutlineColor = color
+    highlight.FillTransparency = 0.15
+    highlight.OutlineTransparency = 0.0
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = char
+    return highlight
+end
+
+local function refreshHighlightColors()
+    for player, data in pairs(avatarHighlights) do
+        if data.highlight and data.highlight.Parent then
+            local role = getRole(player)
+            local color = getRoleColor(role)
+            data.highlight.FillColor = color
+            data.highlight.OutlineColor = color
+        end
+    end
+end
+
+local function updateAvatarColors()
+    -- Clean up old
+    for player, data in pairs(avatarHighlights) do
+        if data.highlight then data.highlight:Destroy() end
+        if data.charAdded then data.charAdded:Disconnect() end
+    end
+    avatarHighlights = {}
+    if avatarConnections.playerAdded then avatarConnections.playerAdded:Disconnect() end
+    if avatarConnections.playerRemoving then avatarConnections.playerRemoving:Disconnect() end
+    avatarConnections = {}
+
+    if not Settings.ColorAvatar then return end
+
+    local function addPlayer(plr)
+        if plr == LP then return end
+        if avatarHighlights[plr] then return end
+        local highlight = createPlayerHighlight(plr)
+        local charAdded = plr.CharacterAdded:Connect(function(char)
+            if avatarHighlights[plr] and avatarHighlights[plr].highlight then
+                avatarHighlights[plr].highlight:Destroy()
+            end
+            local newHighlight = createPlayerHighlight(plr)
+            if avatarHighlights[plr] then
+                avatarHighlights[plr].highlight = newHighlight
+            end
+        end)
+        avatarHighlights[plr] = { highlight = highlight, charAdded = charAdded }
+    end
+
+    for _, plr in pairs(Players:GetPlayers()) do
+        addPlayer(plr)
+    end
+
+    avatarConnections.playerAdded = Players.PlayerAdded:Connect(addPlayer)
+    avatarConnections.playerRemoving = Players.PlayerRemoving:Connect(function(plr)
+        if avatarHighlights[plr] then
+            if avatarHighlights[plr].highlight then avatarHighlights[plr].highlight:Destroy() end
+            if avatarHighlights[plr].charAdded then avatarHighlights[plr].charAdded:Disconnect() end
+            avatarHighlights[plr] = nil
+        end
+    end)
+end
+
+-- Periodically refresh highlight colors (every 2 seconds)
+task.spawn(function()
+    while true do
+        task.wait(2)
+        if Settings.ColorAvatar then
+            refreshHighlightColors()
+        end
+    end
+end)
+
+-- ========== AUTO FARM (PRO) ==========
+local function autoFarm()
+    if not Settings.AutoFarm then
+        if autoFarmConn then autoFarmConn:Disconnect() end
+        return
+    end
+    if autoFarmConn then autoFarmConn:Disconnect() end
+    autoFarmConn = RunService.RenderStepped:Connect(function()
+        local char = LP.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local nearestItem = nil
+        local nearestDist = 15
+        for _, obj in pairs(workspace:GetDescendants()) do
+            if obj:IsA("BasePart") and (obj.Name:lower():find("coin") or obj.Name:lower():find("money") or obj.Name:lower():find("drop") or obj:FindFirstChild("TouchInterest")) then
+                local dist = (hrp.Position - obj.Position).Magnitude
+                if dist < nearestDist and dist < 12 then
+                    nearestDist = dist
+                    nearestItem = obj
+                end
+            end
+        end
+        if nearestItem then
+            local humanoid = char:FindFirstChild("Humanoid")
+            if humanoid then
+                humanoid:MoveTo(nearestItem.Position)
+            end
+        end
+    end)
+end
+
+-- ========== ANTI-KICK ==========
+local function antiKick()
+    if not Settings.AntiKick then return end
+    task.spawn(function()
+        while true do
+            task.wait(10)
+            if LP and LP.Parent then
+                pcall(function()
+                    LP:LoadCharacter()
+                end)
+            end
+        end
+    end)
+end
+
+-- ========== OTHER FUNCTIONS ==========
+local function autoSpawnGun()
+    if not Settings.AutoSpawnGun then return end
+    local role = getRole(LP)
+    if role == "Innocent" and not hasGun(LP) and not hasKnife(LP) then
+        local hasGunInBackpack = false
+        for _, tool in pairs(LP.Backpack:GetChildren()) do
+            if tool:IsA("Tool") and (tool.Name:lower():find("gun") or tool.Name:lower():find("sheriff") or tool.Name:lower():find("pistol")) then
+                hasGunInBackpack = true
+                break
+            end
+        end
+        if not hasGunInBackpack then
+            local gunTemplate = nil
+            for _, obj in pairs(workspace:GetDescendants()) do
+                if obj:IsA("Tool") and (obj.Name:lower():find("gun") or obj.Name:lower():find("sheriff")) then
+                    gunTemplate = obj
+                    break
+                end
+            end
+            if not gunTemplate then
+                for _, obj in pairs(ReplicatedStorage:GetDescendants()) do
+                    if obj:IsA("Tool") and (obj.Name:lower():find("gun") or obj.Name:lower():find("sheriff")) then
+                        gunTemplate = obj
+                        break
+                    end
+                end
+            end
+            if gunTemplate then
+                local newGun = gunTemplate:Clone()
+                newGun.Parent = LP.Backpack
+            else
+                local gun = Instance.new("Tool")
+                gun.Name = "Gun"
+                gun.RequiresHandle = false
+                local handle = Instance.new("Part")
+                handle.Name = "Handle"
+                handle.Size = Vector3.new(1,1,2)
+                handle.Parent = gun
+                gun.Parent = LP.Backpack
+            end
+        end
+    end
+end
+
+local function getDroppedGun()
+    local char = LP.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("Tool") and (obj.Name:lower():find("gun") or obj.Name:lower():find("sheriff") or obj.Name:lower():find("pistol")) then
+            if (hrp.Position - (obj.Parent and obj.Parent.Position or Vector3.new(0,0,0))).Magnitude < 5 then
+                obj.Parent = char
+                break
+            end
+        end
+    end
+end
+
+local function innocentAutoGun()
+    if not Settings.InnocentGun then return end
+    local role = getRole(LP)
+    if role == "Innocent" and not hasGun(LP) and not hasKnife(LP) then
+        getDroppedGun()
+    end
+end
+
+local function autoKnifeThrowLoop()
+    if not Settings.AutoKnifeThrow then return end
+    local char = LP.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    if not (tool.Name:lower():find("knife") or tool.Name:lower():find("dagger")) then return end
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and getRole(plr) ~= "Murderer" then
+            local target = plr.Character and (plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart"))
+            if target then
+                tool:Activate()
+                task.wait(0.2)
+            end
+        end
+    end
+end
+
+local function autoShootLoop()
+    if not Settings.AutoShoot then return end
+    local char = LP.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    if not (tool.Name:lower():find("gun") or tool.Name:lower():find("sheriff") or tool.Name:lower():find("pistol")) then return end
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and isMurderer(plr) then
+            local target = plr.Character and (plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart"))
+            if target then
+                tool:Activate()
+                if Settings.SteelCable and char.HumanoidRootPart then
+                    createSteelCable(char.HumanoidRootPart.Position, target.Position)
+                end
+                task.wait(0.2)
+            end
+        end
+    end
+end
+
+local function setHostageMode()
+    if hostageConn then hostageConn:Disconnect() end
+    if not Settings.HostageMode then return end
+    hostageConn = RunService.Stepped:Connect(function()
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and plr.Character then
+                local humanoid = plr.Character:FindFirstChild("Humanoid")
+                if humanoid then
+                    humanoid.WalkSpeed = 0
+                    humanoid.JumpPower = 0
+                end
+            end
+        end
+    end)
+end
+
+local function flingPlayer(target)
+    if target and target.Character then
+        local hrp = target.Character:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            hrp.Velocity = Vector3.new(math.random(-100,100), math.random(50,150), math.random(-100,100))
+        end
+    end
+end
+local function flingLoop()
+    if Settings.FlingSheriff then
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and getRole(plr) == "Sheriff" then flingPlayer(plr) end
+        end
+    end
+    if Settings.FlingMurderer then
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LP and isMurderer(plr) then flingPlayer(plr) end
+        end
+    end
+end
+
+local function antiFling()
+    if not Settings.AntiFling then
+        if antiFlingConn then antiFlingConn:Disconnect() end
+        return
+    end
+    if antiFlingConn then antiFlingConn:Disconnect() end
+    antiFlingConn = RunService.Stepped:Connect(function()
+        local char = LP.Character
+        if char then
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if hrp and hrp.Velocity.Magnitude > 100 then
+                hrp.Velocity = Vector3.new(0,0,0)
+            end
+        end
+    end)
+end
+
+local function applyMovement()
+    local char = LP.Character
+    if char then
+        local hum = char:FindFirstChild("Humanoid")
+        if hum then
+            hum.WalkSpeed = Settings.Speed
+            hum.JumpPower = Settings.JumpPower
+        end
+    end
+end
+local function setFOV()
+    pcall(function() Camera.FieldOfView = Settings.FOV end)
+end
+
+local function toggleNoclip()
+    if Settings.NoClip then
+        if noclipConn then noclipConn:Disconnect() end
+        noclipConn = RunService.Stepped:Connect(function()
+            local char = LP.Character
+            if char then
+                for _, part in pairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") then part.CanCollide = false end
+                end
+            end
+        end)
+    else
+        if noclipConn then noclipConn:Disconnect() end
+        local char = LP.Character
+        if char then
+            for _, part in pairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then part.CanCollide = true end
+            end
+        end
+    end
+end
+
+local function killAllPlayers()
+    local char = LP.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character then
+            local targetHumanoid = plr.Character:FindFirstChild("Humanoid")
+            local targetHrp = plr.Character:FindFirstChild("HumanoidRootPart")
+            if targetHumanoid and targetHrp then
+                if Settings.SteelCable then
+                    createSteelCable(hrp.Position, targetHrp.Position)
+                end
+                targetHumanoid.Health = 0
+            end
+        end
+    end
+end
+
+local function createKillAllButton()
+    if killAllButton then killAllButton:Destroy() end
+    if not Settings.MurdererKillAll then return end
+    local role = getRole(LP)
+    if role ~= "Murderer" then return end
+    killAllButton = Instance.new("TextButton")
+    killAllButton.Size = UDim2.new(0, 70, 0, 70)
+    killAllButton.Position = UDim2.new(0.5, -35, 0.75, 0)
+    killAllButton.BackgroundColor3 = Color3.fromRGB(255, 80, 100)
+    killAllButton.Text = "🎀\nKILL ALL"
+    killAllButton.TextColor3 = Color3.fromRGB(255,255,255)
+    killAllButton.Font = Enum.Font.GothamBold
+    killAllButton.TextSize = 14
+    killAllButton.BorderSizePixel = 3
+    killAllButton.BorderColor3 = Color3.fromRGB(255, 200, 220)
+    killAllButton.Parent = screenGui
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1,0)
+    corner.Parent = killAllButton
+    local dragging = false
+    local dragStart, btnStart
+    killAllButton.MouseButton1Down:Connect(function()
+        dragging = true
+        dragStart = Vector2.new(Mouse.X, Mouse.Y)
+        btnStart = killAllButton.Position
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = Vector2.new(Mouse.X, Mouse.Y) - dragStart
+            killAllButton.Position = UDim2.new(0, btnStart.X.Offset + delta.X, 0, btnStart.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+    killAllButton.MouseButton1Click:Connect(function()
+        if tick() - lastKillAllTime < killAllCooldown then return end
+        lastKillAllTime = tick()
+        killAllPlayers()
+        killAllButton.BackgroundColor3 = Color3.fromRGB(255, 120, 140)
+        task.wait(0.2)
+        killAllButton.BackgroundColor3 = Color3.fromRGB(255, 80, 100)
+    end)
+end
+
+local function updateKillAllButton()
+    if Settings.MurdererKillAll then
+        createKillAllButton()
+    else
+        if killAllButton then killAllButton:Destroy() end
+        killAllButton = nil
+    end
+end
+
+-- Aimbot circle
+local function createFOVCircle()
+    if aimbotCircle then aimbotCircle:Destroy() end
+    if not Settings.DrawFOVCircle then return end
+    if not Settings.AimbotEnabled then return end
+    local radius = (Settings.AimbotFOV / 360) * Camera.ViewportSize.X
+    aimbotCircle = Instance.new("Frame")
+    aimbotCircle.Size = UDim2.new(0, radius * 2, 0, radius * 2)
+    aimbotCircle.Position = UDim2.new(0.5, -radius, 0.5, -radius)
+    aimbotCircle.BackgroundTransparency = 0.85
+    aimbotCircle.BackgroundColor3 = Color3.fromRGB(255, 80, 120)
+    aimbotCircle.BorderSizePixel = 2
+    aimbotCircle.BorderColor3 = Color3.fromRGB(255, 200, 220)
+    aimbotCircle.Parent = screenGui
+    local circleCorner = Instance.new("UICorner")
+    circleCorner.CornerRadius = UDim.new(1,0)
+    circleCorner.Parent = aimbotCircle
+end
+
+local function updateAimbotCircle()
+    if aimbotCircle then aimbotCircle:Destroy() end
+    if Settings.DrawFOVCircle and Settings.AimbotEnabled then
+        createFOVCircle()
+    end
+end
+
+-- ESP (throttled)
+local espUpdateRate = 0.1
+local lastESPUpdate = 0
+local function updateESP()
+    if not Settings.ESP then
+        for _, v in pairs(espObjects) do
+            if v.label then v.label:Destroy() end
+            if v.box then v.box:Destroy() end
+            if v.tracer then v.tracer:Destroy() end
+            if v.toolIcon then v.toolIcon:Destroy() end
+        end
+        espObjects = {}
+        return
+    end
+    if tick() - lastESPUpdate < espUpdateRate then return end
+    lastESPUpdate = tick()
+    local centerScreen = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+            local hrp = plr.Character.HumanoidRootPart
+            local pos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+            local role = getRole(plr)
+            local col = getRoleColor(role)
+            local dist = (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") and 
+                         (hrp.Position - LP.Character.HumanoidRootPart.Position).Magnitude or 0)
+            local text = string.format("🌸 %s [%s] %.0fm", plr.Name, role, dist)
+            if not espObjects[plr] then
+                local label = Instance.new("TextLabel")
+                label.BackgroundTransparency = 1
+                label.TextStrokeTransparency = 0.2
+                label.TextColor3 = col
+                label.Font = Enum.Font.GothamBold
+                label.TextSize = 14
+                label.Parent = screenGui
+                local box = nil
+                if Settings.Hitbox then
+                    box = Instance.new("Frame")
+                    box.BackgroundTransparency = 0.6
+                    box.BorderSizePixel = 2
+                    box.BorderColor3 = col
+                    box.BackgroundColor3 = col
+                    box.Size = UDim2.new(0, 60, 0, 80)
+                    box.Parent = screenGui
+                end
+                local tracer = nil
+                if Settings.Tracers then
+                    tracer = Instance.new("Frame")
+                    tracer.BackgroundColor3 = col
+                    tracer.BorderSizePixel = 0
+                    tracer.BackgroundTransparency = 0.4
+                    tracer.Parent = screenGui
+                end
+                local toolIcon = nil
+                if Settings.ShowMurdererTools then
+                    toolIcon = Instance.new("TextLabel")
+                    toolIcon.BackgroundTransparency = 1
+                    toolIcon.Text = ""
+                    toolIcon.Font = Enum.Font.GothamBold
+                    toolIcon.TextSize = 24
+                    toolIcon.Parent = screenGui
+                end
+                espObjects[plr] = {label = label, box = box, tracer = tracer, toolIcon = toolIcon}
+            end
+            local data = espObjects[plr]
+            data.label.TextColor3 = col
+            if data.box then data.box.BorderColor3 = col end
+            if data.tracer then data.tracer.BackgroundColor3 = col end
+            if data.toolIcon then
+                if hasKnife(plr) then data.toolIcon.Text = "🔪"
+                elseif hasGun(plr) then data.toolIcon.Text = "🔫"
+                else data.toolIcon.Text = "🐱" end
+                data.toolIcon.TextColor3 = col
+            end
+            if onScreen then
+                data.label.Text = text
+                data.label.Position = UDim2.new(0, pos.X - 100, 0, pos.Y - 30)
+                data.label.Size = UDim2.new(0, 200, 0, 22)
+                data.label.Visible = true
+                if Settings.Hitbox and data.box then
+                    local sizeOnScreen = 100 / (pos.Z or 1)
+                    data.box.Size = UDim2.new(0, sizeOnScreen, 0, sizeOnScreen * 1.5)
+                    data.box.Position = UDim2.new(0, pos.X - sizeOnScreen/2, 0, pos.Y - sizeOnScreen*0.75)
+                    data.box.Visible = true
+                elseif data.box then data.box.Visible = false end
+                if Settings.Tracers and data.tracer then
+                    local startPos = centerScreen
+                    local endPos = Vector2.new(pos.X, pos.Y)
+                    local length = (endPos - startPos).Magnitude
+                    local angle = math.atan2(endPos.Y - startPos.Y, endPos.X - startPos.X)
+                    data.tracer.Position = UDim2.new(0, startPos.X, 0, startPos.Y)
+                    data.tracer.Size = UDim2.new(0, length, 0, 3)
+                    data.tracer.Rotation = math.deg(angle)
+                    data.tracer.Visible = true
+                elseif data.tracer then data.tracer.Visible = false end
+                if Settings.ShowMurdererTools and data.toolIcon and data.toolIcon.Text ~= "" then
+                    data.toolIcon.Position = UDim2.new(0, pos.X - 20, 0, pos.Y - 60)
+                    data.toolIcon.Size = UDim2.new(0, 40, 0, 40)
+                    data.toolIcon.Visible = true
+                elseif data.toolIcon then data.toolIcon.Visible = false end
+            else
+                data.label.Visible = false
+                if data.box then data.box.Visible = false end
+                if data.tracer then data.tracer.Visible = false end
+                if data.toolIcon then data.toolIcon.Visible = false end
+            end
+        elseif espObjects[plr] then
+            local data = espObjects[plr]
+            data.label.Visible = false
+            if data.box then data.box.Visible = false end
+            if data.tracer then data.tracer.Visible = false end
+            if data.toolIcon then data.toolIcon.Visible = false end
+        end
+    end
+    for plr, data in pairs(espObjects) do
+        if not plr or not plr.Parent then
+            data.label:Destroy()
+            if data.box then data.box:Destroy() end
+            if data.tracer then data.tracer:Destroy() end
+            if data.toolIcon then data.toolIcon:Destroy() end
+            espObjects[plr] = nil
+        end
+    end
+end
+
+-- ========== TELEPORT LIST ==========
+local function updateTeleportList()
+    if not teleportFrame then return end
+    for _, child in pairs(teleportFrame:GetChildren()) do
+        if child:IsA("TextButton") and child ~= refreshTele and child ~= closeTele and child ~= teleTitle then
+            child:Destroy()
+        end
+    end
+    local y = 45
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(0, 190, 0, 40)
+            btn.Position = UDim2.new(0, 10, 0, y)
+            btn.Text = "🐱 " .. plr.Name .. " (" .. getRole(plr) .. ")"
+            btn.BackgroundColor3 = Color3.fromRGB(255, 180, 200)
+            btn.TextColor3 = Color3.fromRGB(0,0,0)
+            btn.Font = Enum.Font.GothamBold
+            btn.TextSize = 14
+            btn.Parent = teleportFrame
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 8)
+            corner.Parent = btn
+            btn.MouseButton1Click:Connect(function()
+                if LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+                    LP.Character.HumanoidRootPart.CFrame = plr.Character.HumanoidRootPart.CFrame * CFrame.new(0, 2, 0)
+                    teleportFrame.Visible = false
+                    teleportButton.Text = "🎀"
+                end
+            end)
+            y = y + 45
+        end
+    end
+    teleportFrame.CanvasSize = UDim2.new(0,0,0, y+10)
+end
+
+-- ========== DRAGGABLE HELP ==========
+local function makeDraggable(btn)
+    local dragging = false
+    local dragStart, btnStart
+    btn.MouseButton1Down:Connect(function()
+        dragging = true
+        dragStart = Vector2.new(Mouse.X, Mouse.Y)
+        btnStart = btn.Position
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = Vector2.new(Mouse.X, Mouse.Y) - dragStart
+            btn.Position = UDim2.new(0, btnStart.X.Offset + delta.X, 0, btnStart.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+end
+
+-- ========== GUI ==========
+local guiParent = LP:FindFirstChild("PlayerGui")
+if not guiParent then
+    guiParent = game:GetService("CoreGui")
+end
+screenGui = Instance.new("ScreenGui")
+screenGui.Name = "HelloKitty_NEON"
+screenGui.Parent = guiParent
+screenGui.ResetOnSpawn = false
+
+-- Main frame
+mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 450, 0, 800)
+mainFrame.Position = UDim2.new(0.1, 0, 0.1, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(255, 210, 225)
+mainFrame.BackgroundTransparency = 0.05
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Visible = true
+mainFrame.Parent = screenGui
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 20)
+mainCorner.Parent = mainFrame
+
+-- Title bar
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1,0,0,45)
+titleBar.BackgroundColor3 = Color3.fromRGB(255, 160, 180)
+titleBar.Parent = mainFrame
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 20)
+titleCorner.Parent = titleBar
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1,-100,1,0)
+titleText.Position = UDim2.new(0,15,0,0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "🎀 HELLO KITTY NEON PRO 🎀"
+titleText.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = 18
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.Parent = titleBar
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 35, 0, 35)
+minBtn.Position = UDim2.new(1, -80, 0, 5)
+minBtn.BackgroundColor3 = Color3.fromRGB(255, 130, 150)
+minBtn.Text = "−"
+minBtn.TextColor3 = Color3.fromRGB(255,255,255)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 24
+minBtn.Parent = titleBar
+local minCorner = Instance.new("UICorner")
+minCorner.CornerRadius = UDim.new(0, 10)
+minCorner.Parent = minBtn
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    if minimized then
+        scrollFrame.Visible = false
+        statusLabel.Visible = false
+        mainFrame.Size = UDim2.new(0, 450, 0, 45)
+        minBtn.Text = "+"
+    else
+        scrollFrame.Visible = true
+        statusLabel.Visible = true
+        mainFrame.Size = UDim2.new(0, 450, 0, 800)
+        minBtn.Text = "−"
+    end
+end)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 35, 0, 35)
+closeBtn.Position = UDim2.new(1, -40, 0, 5)
+closeBtn.BackgroundColor3 = Color3.fromRGB(255, 100, 100)
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.fromRGB(255,255,255)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 18
+closeBtn.Parent = titleBar
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 10)
+closeCorner.Parent = closeBtn
+closeBtn.MouseButton1Click:Connect(function()
+    screenGui:Destroy()
+end)
+
+-- Scrollable content
+local scrollFrame = Instance.new("ScrollingFrame")
+scrollFrame.Size = UDim2.new(1,-20,1,-60)
+scrollFrame.Position = UDim2.new(0,10,0,55)
+scrollFrame.BackgroundTransparency = 1
+scrollFrame.CanvasSize = UDim2.new(0,0,0,1600)
+scrollFrame.ScrollBarThickness = 4
+scrollFrame.Parent = mainFrame
+
+-- Helper: create toggle
+local function createToggle(parent, text, setting, yPos)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 410, 0, 40)
+    btn.Position = UDim2.new(0, 10, 0, yPos)
+    btn.BackgroundColor3 = Color3.fromRGB(255, 190, 210)
+    btn.Text = text .. ": " .. (Settings[setting] and "ON ♡" or "OFF 💔")
+    btn.TextColor3 = Color3.fromRGB(80, 40, 60)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.Parent = parent
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 12)
+    corner.Parent = btn
+    btn.MouseButton1Click:Connect(function()
+        Settings[setting] = not Settings[setting]
+        btn.Text = text .. ": " .. (Settings[setting] and "ON ♡" or "OFF 💔")
+        if setting == "NoClip" then toggleNoclip()
+        elseif setting == "AutoFarm" then autoFarm()
+        elseif setting == "HostageMode" then setHostageMode()
+        elseif setting == "AntiFling" then antiFling()
+        elseif setting == "MurdererKillAll" then updateKillAllButton()
+        elseif setting == "AimbotEnabled" or setting == "DrawFOVCircle" then updateAimbotCircle()
+        elseif setting == "ColorAvatar" then updateAvatarColors()
+        end
+    end)
+    return btn
+end
+
+-- Helper: create slider
+local function createSlider(parent, text, setting, min, max, yPos)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 410, 0, 65)
+    frame.Position = UDim2.new(0, 10, 0, yPos)
+    frame.BackgroundColor3 = Color3.fromRGB(255, 190, 210)
+    frame.Parent = parent
+    local frameCorner = Instance.new("UICorner")
+    frameCorner.CornerRadius = UDim.new(0, 12)
+    frameCorner.Parent = frame
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1,0,0,28)
+    label.BackgroundTransparency = 1
+    label.Text = text .. ": " .. tostring(Settings[setting])
+    label.TextColor3 = Color3.fromRGB(80, 40, 60)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 14
+    label.Parent = frame
+
+    local sliderBg = Instance.new("Frame")
+    sliderBg.Size = UDim2.new(0.9,0,0,8)
+    sliderBg.Position = UDim2.new(0.05,0,0.7,0)
+    sliderBg.BackgroundColor3 = Color3.fromRGB(200, 140, 160)
+    sliderBg.Parent = frame
+    local sliderCorner = Instance.new("UICorner")
+    sliderCorner.CornerRadius = UDim.new(1,0)
+    sliderCorner.Parent = sliderBg
+
+    local knob = Instance.new("TextButton")
+    knob.Size = UDim2.new(0, 30, 0, 30)
+    knob.Position = UDim2.new((Settings[setting]-min)/(max-min), -15, 0, -11)
+    knob.BackgroundColor3 = Color3.fromRGB(255, 120, 140)
+    knob.Text = "🐱"
+    knob.TextColor3 = Color3.fromRGB(255,255,255)
+    knob.Font = Enum.Font.GothamBold
+    knob.TextSize = 20
+    knob.BorderSizePixel = 1
+    knob.BorderColor3 = Color3.fromRGB(255, 200, 220)
+    knob.Parent = sliderBg
+    local knobCorner = Instance.new("UICorner")
+    knobCorner.CornerRadius = UDim.new(1,0)
+    knobCorner.Parent = knob
+
+    local function setValueFromX(xPosition)
+        local relativeX = math.clamp((xPosition - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
+        local val = math.floor(min + relativeX * (max - min))
+        Settings[setting] = val
+        label.Text = text .. ": " .. tostring(val)
+        knob.Position = UDim2.new(relativeX, -15, 0, -11)
+        if setting == "Speed" then applyMovement()
+        elseif setting == "JumpPower" then applyMovement()
+        elseif setting == "FOV" then setFOV()
+        elseif setting == "AimbotFOV" then updateAimbotCircle()
+        end
+    end
+
+    sliderBg.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            setValueFromX(input.Position.X)
+        end
+    end)
+
+    local dragging = false
+    knob.MouseButton1Down:Connect(function() dragging = true end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            setValueFromX(input.Position.X)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+
+    return frame
+end
+
+-- Helper: create dropdown
+local function createDropdown(parent, text, setting, options, yPos)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 410, 0, 40)
+    frame.Position = UDim2.new(0, 10, 0, yPos)
+    frame.BackgroundColor3 = Color3.fromRGB(255, 190, 210)
+    frame.Parent = parent
+    local frameCorner = Instance.new("UICorner")
+    frameCorner.CornerRadius = UDim.new(0, 12)
+    frameCorner.Parent = frame
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(0.5,0,1,0)
+    label.Position = UDim2.new(0,10,0,0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.fromRGB(80, 40, 60)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 14
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = frame
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.4,0,1,0)
+    btn.Position = UDim2.new(0.55,0,0,0)
+    btn.BackgroundColor3 = Color3.fromRGB(255, 140, 160)
+    btn.Text = tostring(Settings[setting])
+    btn.TextColor3 = Color3.fromRGB(255,255,255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.Parent = frame
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 10)
+    btnCorner.Parent = btn
+
+    local currentIndex = 1
+    for i, opt in ipairs(options) do
+        if opt == Settings[setting] then currentIndex = i break end
+    end
+
+    btn.MouseButton1Click:Connect(function()
+        currentIndex = currentIndex % #options + 1
+        Settings[setting] = options[currentIndex]
+        btn.Text = tostring(options[currentIndex])
+    end)
+    return frame
+end
+
+-- Build UI
+local y = 10
+createToggle(scrollFrame, "🌸 ESP", "ESP", y); y = y + 48
+createToggle(scrollFrame, "🌸 Hitbox Visual", "Hitbox", y); y = y + 48
+createToggle(scrollFrame, "🌸 Tracers", "Tracers", y); y = y + 48
+createToggle(scrollFrame, "🌸 Show Murderer Tools", "ShowMurdererTools", y); y = y + 48
+createToggle(scrollFrame, "🌸 Auto Farm", "AutoFarm", y); y = y + 48
+createToggle(scrollFrame, "🌸 Auto Knife Throw", "AutoKnifeThrow", y); y = y + 48
+createToggle(scrollFrame, "🌸 Hostage Mode", "HostageMode", y); y = y + 48
+createToggle(scrollFrame, "🌸 Sheriff Auto Shoot", "AutoShoot", y); y = y + 48
+createToggle(scrollFrame, "🌸 Auto Pickup Gun", "AutoPickupGun", y); y = y + 48
+createToggle(scrollFrame, "🌸 Innocent Auto Pickup", "InnocentGun", y); y = y + 48
+createToggle(scrollFrame, "🌸 Auto Spawn Gun (Innocent)", "AutoSpawnGun", y); y = y + 48
+createToggle(scrollFrame, "🌸 Steel Cable", "SteelCable", y); y = y + 48
+createToggle(scrollFrame, "🌸 Murderer Kill All", "MurdererKillAll", y); y = y + 48
+createToggle(scrollFrame, "🎀 Aimbot (Master)", "AimbotEnabled", y); y = y + 48
+createSlider(scrollFrame, "🎀 Aimbot FOV", "AimbotFOV", 30, 180, y); y = y + 70
+createDropdown(scrollFrame, "🎀 Aim Part", "AimbotPart", {"Head", "Body"}, y); y = y + 55
+createSlider(scrollFrame, "🎀 Aimbot Smoothing", "AimbotSmoothing", 1, 20, y); y = y + 70
+createToggle(scrollFrame, "🎀 Silent Aim", "AimbotSilent", y); y = y + 48
+createToggle(scrollFrame, "🎀 Draw FOV Circle", "DrawFOVCircle", y); y = y + 48
+createDropdown(scrollFrame, "🎀 Big Hitbox Radius", "BigHitboxRadius", {1,2,3,4,5,6,7,8,9,10}, y); y = y + 55
+createToggle(scrollFrame, "🎀 3D Avatar Color (Wallhack)", "ColorAvatar", y); y = y + 48
+createToggle(scrollFrame, "🎀 Fling Sheriff", "FlingSheriff", y); y = y + 48
+createToggle(scrollFrame, "🎀 Fling Murderer", "FlingMurderer", y); y = y + 48
+createToggle(scrollFrame, "🎀 Anti Fling", "AntiFling", y); y = y + 48
+createToggle(scrollFrame, "🎀 Noclip", "NoClip", y); y = y + 48
+createDropdown(scrollFrame, "🎀 Walk Speed", "Speed", {16,50,100,150}, y); y = y + 55
+createSlider(scrollFrame, "🎀 Jump Power", "JumpPower", 50, 200, y); y = y + 70
+createSlider(scrollFrame, "🎀 FOV", "FOV", 70, 120, y); y = y + 70
+scrollFrame.CanvasSize = UDim2.new(0,0,0, y+30)
+
+-- Jump to Bottom button
+local jumpBottom = Instance.new("TextButton")
+jumpBottom.Size = UDim2.new(0, 120, 0, 30)
+jumpBottom.Position = UDim2.new(1, -130, 0, 10)
+jumpBottom.BackgroundColor3 = Color3.fromRGB(255, 140, 160)
+jumpBottom.Text = "⬇ Jump Bottom"
+jumpBottom.TextColor3 = Color3.fromRGB(255,255,255)
+jumpBottom.Font = Enum.Font.GothamBold
+jumpBottom.TextSize = 14
+jumpBottom.Parent = scrollFrame
+local jumpCorner = Instance.new("UICorner")
+jumpCorner.CornerRadius = UDim.new(0, 10)
+jumpCorner.Parent = jumpBottom
+jumpBottom.MouseButton1Click:Connect(function()
+    scrollFrame.CanvasPosition = Vector2.new(0, scrollFrame.CanvasSize.Y.Offset - scrollFrame.Size.Y.Offset)
+end)
+
+-- Status label
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -20, 0, 30)
+statusLabel.Position = UDim2.new(0, 10, 1, -35)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "🌸 Role: Unknown 🌸"
+statusLabel.TextColor3 = Color3.fromRGB(255, 120, 160)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 13
+statusLabel.Parent = mainFrame
+
+-- Teleport frame
+teleportFrame = Instance.new("ScrollingFrame")
+teleportFrame.Size = UDim2.new(0, 250, 0, 320)
+teleportFrame.Position = UDim2.new(0.7, 0, 0.1, 0)
+teleportFrame.BackgroundColor3 = Color3.fromRGB(255, 200, 215)
+teleportFrame.BackgroundTransparency = 0.1
+teleportFrame.BorderSizePixel = 2
+teleportFrame.BorderColor3 = Color3.fromRGB(255, 140, 160)
+teleportFrame.CanvasSize = UDim2.new(0,0,0,300)
+teleportFrame.ScrollBarThickness = 4
+teleportFrame.Visible = false
+teleportFrame.Parent = screenGui
+local teleCorner = Instance.new("UICorner")
+teleCorner.CornerRadius = UDim.new(0, 15)
+teleCorner.Parent = teleportFrame
+
+local teleTitle = Instance.new("Frame")
+teleTitle.Size = UDim2.new(1,0,0,40)
+teleTitle.BackgroundColor3 = Color3.fromRGB(255, 160, 180)
+teleTitle.Parent = teleportFrame
+local teleTitleCorner = Instance.new("UICorner")
+teleTitleCorner.CornerRadius = UDim.new(0, 15)
+teleTitleCorner.Parent = teleTitle
+
+local teleTitleText = Instance.new("TextLabel")
+teleTitleText.Size = UDim2.new(1,-40,1,0)
+teleTitleText.Position = UDim2.new(0,10,0,0)
+teleTitleText.BackgroundTransparency = 1
+teleTitleText.Text = "🐱 TELEPORT 🐱"
+teleTitleText.TextColor3 = Color3.fromRGB(255,255,255)
+teleTitleText.Font = Enum.Font.GothamBold
+teleTitleText.TextSize = 16
+teleTitleText.TextXAlignment = Enum.TextXAlignment.Left
+teleTitleText.Parent = teleTitle
+
+local closeTele = Instance.new("TextButton")
+closeTele.Size = UDim2.new(0, 30, 0, 30)
+closeTele.Position = UDim2.new(1, -35, 0, 5)
+closeTele.BackgroundColor3 = Color3.fromRGB(255, 100, 100)
+closeTele.Text = "✕"
+closeTele.TextColor3 = Color3.fromRGB(255,255,255)
+closeTele.Font = Enum.Font.GothamBold
+closeTele.TextSize = 16
+closeTele.Parent = teleTitle
+local closeTeleCorner = Instance.new("UICorner")
+closeTeleCorner.CornerRadius = UDim.new(0, 8)
+closeTeleCorner.Parent = closeTele
+closeTele.MouseButton1Click:Connect(function()
+    teleportFrame.Visible = false
+    teleportButton.Text = "🎀"
+end)
+
+local refreshTele = Instance.new("TextButton")
+refreshTele.Size = UDim2.new(0, 50, 0, 30)
+refreshTele.Position = UDim2.new(1, -60, 0, 45)
+refreshTele.Text = "⟳"
+refreshTele.BackgroundColor3 = Color3.fromRGB(255, 140, 160)
+refreshTele.TextColor3 = Color3.fromRGB(255,255,255)
+refreshTele.Font = Enum.Font.GothamBold
+refreshTele.TextSize = 18
+refreshTele.Parent = teleportFrame
+local refreshTeleCorner = Instance.new("UICorner")
+refreshTeleCorner.CornerRadius = UDim.new(0, 10)
+refreshTeleCorner.Parent = refreshTele
+refreshTele.MouseButton1Click:Connect(updateTeleportList)
+
+-- Floating buttons
+menuButton = Instance.new("TextButton")
+menuButton.Size = UDim2.new(0, 70, 0, 70)
+menuButton.Position = UDim2.new(0, 15, 1, -85)
+menuButton.BackgroundColor3 = Color3.fromRGB(255, 120, 150)
+menuButton.Text = "🎀"
+menuButton.TextColor3 = Color3.fromRGB(255,255,255)
+menuButton.Font = Enum.Font.GothamBold
+menuButton.TextSize = 40
+menuButton.BorderSizePixel = 2
+menuButton.BorderColor3 = Color3.fromRGB(255, 200, 220)
+menuButton.Parent = screenGui
+local menuCorner = Instance.new("UICorner")
+menuCorner.CornerRadius = UDim.new(1,0)
+menuCorner.Parent = menuButton
+makeDraggable(menuButton)
+menuButton.MouseButton1Click:Connect(function()
+    if minimized then
+        minimized = false
+        scrollFrame.Visible = true
+        statusLabel.Visible = true
+        mainFrame.Size = UDim2.new(0, 450, 0, 800)
+        minBtn.Text = "−"
+    end
+    mainFrame.Visible = not mainFrame.Visible
+end)
+
+teleportButton = Instance.new("TextButton")
+teleportButton.Size = UDim2.new(0, 55, 0, 55)
+teleportButton.Position = UDim2.new(1, -65, 1, -65)
+teleportButton.BackgroundColor3 = Color3.fromRGB(255, 100, 130)
+teleportButton.Text = "🎀"
+teleportButton.TextColor3 = Color3.fromRGB(255,255,255)
+teleportButton.Font = Enum.Font.GothamBold
+teleportButton.TextSize = 30
+teleportButton.BorderSizePixel = 2
+teleportButton.BorderColor3 = Color3.fromRGB(255, 200, 220)
+teleportButton.Parent = screenGui
+local tpCorner = Instance.new("UICorner")
+tpCorner.CornerRadius = UDim.new(1,0)
+tpCorner.Parent = teleportButton
+makeDraggable(teleportButton)
+teleportButton.MouseButton1Click:Connect(function()
+    teleportFrame.Visible = not teleportFrame.Visible
+    teleportButton.Text = teleportFrame.Visible and "🐱" or "🎀"
+    if teleportFrame.Visible then updateTeleportList() end
+end)
+
+-- ========== START LOOPS ==========
+RunService.RenderStepped:Connect(updateESP)
+RunService.RenderStepped:Connect(applyMovement)
+RunService.RenderStepped:Connect(setFOV)
+RunService.RenderStepped:Connect(doVisibleAimbot)
+
+toggleNoclip()
+autoFarm()
+antiFling()
+setHostageMode()
+updateAimbotCircle()
+updateKillAllButton()
+updateAvatarColors()
+antiKick()
+
+-- Auto spawn gun loop
+task.spawn(function()
+    while screenGui and screenGui.Parent do
+        autoSpawnGun()
+        task.wait(2)
+    end
+end)
+
+-- Innocent auto-pickup loop
+task.spawn(function()
+    while screenGui and screenGui.Parent do
+        innocentAutoGun()
+        task.wait(1)
+    end
+end)
+
+-- Background loops
+task.spawn(function()
+    while screenGui and screenGui.Parent do
+        statusLabel.Text = "🌸 Your Role: " .. getRole(LP) .. " 🌸"
+        if Settings.AutoShoot then autoShootLoop() end
+        if Settings.AutoPickupGun then getDroppedGun() task.wait(0.5) end
+        if Settings.FlingSheriff or Settings.FlingMurderer then flingLoop() end
+        task.wait(0.3)
+    end
+end)
+
+updateTeleportList()
+game:GetService("StarterGui"):SetCore("ChatMakeSystemMessage", {
+    Text = "🎀 Hello Kitty NEON Pro loaded! Persistent 3D wallhack & aimbot fixed 🩷",
+    Color = Color3.fromRGB(255, 160, 200)
+})
+print("🌸 Pro Edition active – enjoy! 🎀")
